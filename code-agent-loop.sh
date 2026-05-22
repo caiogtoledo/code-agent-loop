@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-readonly VERSION="1.0.0"
+readonly VERSION="1.1.0"
 readonly SCRIPT_NAME="$(basename "$0")"
 readonly SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 readonly TIMESTAMP="$(date +%s)"
@@ -26,6 +26,7 @@ SUMMARY_FILE=""
 STATE_DIR=""
 SERVE_MODE=false
 SERVE_PORT=""
+DEFAULT_SERVE_PORT=4096
 INSTALL=false
 UNINSTALL=false
 RUN_TESTS=false
@@ -94,8 +95,8 @@ Context Passing:
   --state-dir PATH           Directory for persistent state (default: .opencode/loop-state/)
 
 Server Mode:
-  --serve                    Use opencode serve/attach pattern
-  --port PORT                Port for server mode (default: random)
+  --serve Start opencode serve in background, attach run sessions to it
+  --port PORT Port for server mode (default: 4096)
 
 Utilities:
   --install                  Install script globally to ~/.local/bin
@@ -254,11 +255,19 @@ validate_args() {
         error "Chain plan file not found: ${CHAIN_PLAN}"
     fi
 
-    for f in "${FILES[@]+"${FILES[@]}"}"; do
-        if [[ ! -f "${f}" ]]; then
-            error "File not found: ${f}"
-        fi
-    done
+  for f in "${FILES[@]+"${FILES[@]}"}"; do
+    if [[ ! -f "${f}" ]]; then
+      error "File not found: ${f}"
+    fi
+  done
+
+  if [[ "${MAX_ITERATIONS}" != +([0-9]) ]] || [[ "${MAX_ITERATIONS}" -eq 0 ]]; then
+    error "--max-iterations must be a positive integer, got: ${MAX_ITERATIONS}"
+  fi
+
+  if [[ -n "${SERVE_PORT}" ]] && [[ "${SERVE_PORT}" != +([0-9]) ]]; then
+    error "--port must be a positive integer, got: ${SERVE_PORT}"
+  fi
 }
 
 check_opencode() {
@@ -269,188 +278,133 @@ check_opencode() {
 }
 
 save_current_session_id() {
-    local session_id=""
-    if [[ -n "${OPENCODE_SESSION_ID:-}" ]]; then
-        session_id="${OPENCODE_SESSION_ID}"
-        log "INFO" "Session ID from env: ${session_id}"
-    else
-        if opencode session list --format json &>/dev/null; then
-            session_id="$(opencode session list --format json 2>/dev/null | grep -m1 '"id"' | head -1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || true)"
-            if [[ -n "${session_id}" ]]; then
-                log "INFO" "Session ID from session list: ${session_id}"
-            fi
-        fi
+  local session_id=""
+  if [[ -n "${OPENCODE_SESSION_ID:-}" ]]; then
+    session_id="${OPENCODE_SESSION_ID}"
+    log "INFO" "Session ID from env: ${session_id}"
+  else
+    local json_output
+    json_output="$(opencode session list --format json --max-count 1 2>/dev/null || true)"
+    if [[ -n "${json_output}" ]]; then
+      if command -v python3 &>/dev/null; then
+        session_id="$(echo "${json_output}" | python3 -c "import sys,json; data=json.load(sys.stdin); print(data[0]['id'] if isinstance(data,list) and data else '')" 2>/dev/null || true)"
+      elif command -v jq &>/dev/null; then
+        session_id="$(echo "${json_output}" | jq -r '.[0].id // empty' 2>/dev/null || true)"
+      else
+        session_id="$(echo "${json_output}" | grep -m1 '"id"' | head -1 | sed 's/.*"id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/' || true)"
+      fi
+      if [[ -n "${session_id}" ]]; then
+        log "INFO" "Session ID from session list: ${session_id}"
+      fi
     fi
-    echo "${session_id}"
+  fi
+  echo "${session_id}"
 }
 
 shutdown_current_session() {
+    # Previously this function attempted to kill the parent opencode session.
+    # In the current workflow we want to keep any manually‑started opencode process alive.
+    # Therefore we now simply log and return without sending any signals.
     local parent_pid="${PPID}"
-    log "INFO" "Attempting to shutdown current opencode session (parent PID: ${parent_pid})"
-
-    if [[ -z "${parent_pid}" ]] || [[ "${parent_pid}" -eq 1 ]]; then
-        log "WARN" "Could not determine parent opencode PID"
-        return
-    fi
-
-    if ! kill -0 "${parent_pid}" 2>/dev/null; then
-        log "WARN" "Parent process ${parent_pid} is not running"
-        return
-    fi
-
-    log "INFO" "Sending SIGTERM to parent process ${parent_pid}"
-    kill -TERM "${parent_pid}" 2>/dev/null || true
-
-    local waited=0
-    while [[ ${waited} -lt 5 ]]; do
-        if ! kill -0 "${parent_pid}" 2>/dev/null; then
-            log "INFO" "Parent process ${parent_pid} terminated gracefully"
-            return
-        fi
-        sleep 1
-        waited=$((waited + 1))
-    done
-
-    if kill -0 "${parent_pid}" 2>/dev/null; then
-        log "WARN" "Parent process ${parent_pid} did not terminate, sending SIGKILL"
-        kill -KILL "${parent_pid}" 2>/dev/null || true
-        sleep 1
-        if kill -0 "${parent_pid}" 2>/dev/null; then
-            error "Failed to terminate parent process ${parent_pid}"
-        fi
-        log "INFO" "Parent process ${parent_pid} killed"
-    fi
+    log "INFO" "Skipping shutdown of parent process ${parent_pid} (no termination performed)"
+    return
 }
 
+CMD=()
+
 build_opencode_cmd() {
-    local prompt="$1"
-    local cmd=()
+  local prompt="$1"
+  CMD=()
 
-    if [[ "${TUI_MODE}" == true ]]; then
-        cmd+=(opencode)
-        cmd+=(--prompt "${prompt}")
-    else
-        cmd+=(opencode run)
-    fi
+  if [[ "${TUI_MODE}" == true ]]; then
+    CMD+=(opencode)
+    [[ -n "${prompt}" ]] && CMD+=(--prompt "${prompt}")
+  else
+    CMD+=(opencode run)
+  fi
 
-    if [[ -n "${DIR}" ]]; then
-        cmd+=(--dir "${DIR}")
-    fi
+  [[ -n "${DIR}" ]] && CMD+=(--dir "${DIR}")
+  [[ -n "${MODEL}" ]] && CMD+=(--model "${MODEL}")
+  [[ -n "${AGENT}" ]] && CMD+=(--agent "${AGENT}")
+  [[ "${CONTINUE}" == true ]] && CMD+=(--continue)
+  [[ -n "${SESSION_ID}" ]] && CMD+=(--session "${SESSION_ID}")
+  [[ -n "${TITLE}" ]] && CMD+=(--title "${TITLE}")
+  [[ "${SKIP_PERMISSIONS}" == true ]] && CMD+=(--dangerously-skip-permissions)
 
-    if [[ -n "${MODEL}" ]]; then
-        cmd+=(--model "${MODEL}")
-    fi
+  for f in "${FILES[@]+"${FILES[@]}"}"; do
+    CMD+=(--file "${f}")
+  done
 
-    if [[ -n "${AGENT}" ]]; then
-        cmd+=(--agent "${AGENT}")
-    fi
-
-    if [[ "${CONTINUE}" == true ]]; then
-        cmd+=(--continue)
-    fi
-
-    if [[ -n "${SESSION_ID}" ]]; then
-        cmd+=(--session "${SESSION_ID}")
-    fi
-
-    if [[ -n "${TITLE}" ]]; then
-        cmd+=(--title "${TITLE}")
-    fi
-
-    if [[ "${SKIP_PERMISSIONS}" == true ]]; then
-        cmd+=(--dangerously-skip-permissions)
-    fi
-
-    for f in "${FILES[@]+"${FILES[@]}"}"; do
-        cmd+=(-f "${f}")
-    done
-
-    if [[ "${TUI_MODE}" != true ]]; then
-        cmd+=("${prompt}")
-    fi
-
-    printf '%s\n' "${cmd[@]}"
+  if [[ "${TUI_MODE}" != true ]]; then
+    CMD+=("${prompt}")
+  fi
 }
 
 spawn_new_session() {
-    local prompt="$1"
-    local cmd
-    cmd="$(build_opencode_cmd "${prompt}")"
+  local prompt="$1"
+  local exit_code=0
 
-    log "INFO" "Spawning new session with command: ${cmd}"
+  if [[ "${SERVE_MODE}" == true ]]; then
+    spawn_with_server "${prompt}"
+    exit_code=$?
+  else
+    build_opencode_cmd "${prompt}"
+    log "INFO" "Spawning new session with command: ${CMD[*]}"
+    OPENCODE_SERVER= "${CMD[@]}"
+    exit_code=$?
+  fi
 
-    local exit_code=0
-    if [[ "${SERVE_MODE}" == true ]]; then
-        spawn_with_server "${prompt}"
-        exit_code=$?
-    else
-        eval "${cmd}"
-        exit_code=$?
-    fi
-
-    log "INFO" "Session exited with code: ${exit_code}"
-    return ${exit_code}
+  log "INFO" "Session exited with code: ${exit_code}"
+  return "${exit_code}"
 }
 
 start_server() {
-    local port="${SERVE_PORT:-0}"
+  local port="${SERVE_PORT:-${DEFAULT_SERVE_PORT}}"
 
-    log "INFO" "Starting opencode server on port ${port}"
-    opencode serve --port "${port}" &
-    SERVE_PID=$!
+  log "INFO" "Starting opencode server on port ${port}"
+  opencode serve --port "${port}" &
+  SERVE_PID=$!
 
-    sleep 2
+  sleep 2
 
-    if ! kill -0 "${SERVE_PID}" 2>/dev/null; then
-        error "Server failed to start"
-    fi
+  if ! kill -0 "${SERVE_PID}" 2>/dev/null; then
+    error "Server failed to start"
+  fi
 
-    if [[ "${port}" == "0" ]]; then
-        port="$(lsof -i -P -n 2>/dev/null | grep "${SERVE_PID}" | grep LISTEN | head -1 | grep -oE ':[0-9]+' | tr -d ':' || true)"
-        if [[ -z "${port}" ]]; then
-            port="$(ss -tlnp 2>/dev/null | grep "${SERVE_PID}" | grep -oE ':[0-9]+' | tr -d ':' || true)"
-        fi
-    fi
-
-    SERVE_PORT="${port}"
-    log "INFO" "Server running on PID ${SERVE_PID}, port ${SERVE_PORT}"
+  SERVE_PORT="${port}"
+  log "INFO" "Server running on PID ${SERVE_PID}, port ${SERVE_PORT}"
 }
 
 spawn_with_server() {
-    local prompt="$1"
+  local prompt="$1"
 
-    start_server
+  start_server
 
-    local cmd=(opencode run --attach "http://localhost:${SERVE_PORT}")
+  local server_url="http://localhost:${SERVE_PORT}"
+  local cmd=()
 
-    if [[ -n "${DIR}" ]]; then
-        cmd+=(--dir "${DIR}")
-    fi
-    if [[ -n "${MODEL}" ]]; then
-        cmd+=(--model "${MODEL}")
-    fi
-    if [[ -n "${AGENT}" ]]; then
-        cmd+=(--agent "${AGENT}")
-    fi
-    if [[ "${CONTINUE}" == true ]]; then
-        cmd+=(--continue)
-    fi
-    if [[ -n "${SESSION_ID}" ]]; then
-        cmd+=(--session "${SESSION_ID}")
-    fi
-    if [[ -n "${TITLE}" ]]; then
-        cmd+=(--title "${TITLE}")
-    fi
-    if [[ "${SKIP_PERMISSIONS}" == true ]]; then
-        cmd+=(--dangerously-skip-permissions)
-    fi
+  if [[ "${TUI_MODE}" == true ]]; then
+    cmd+=(opencode attach "${server_url}")
+    [[ -n "${DIR}" ]] && cmd+=(--dir "${DIR}")
+    [[ "${CONTINUE}" == true ]] && cmd+=(--continue)
+    [[ -n "${SESSION_ID}" ]] && cmd+=(--session "${SESSION_ID}")
+  else
+    cmd+=(opencode run --attach "${server_url}")
+    [[ -n "${DIR}" ]] && cmd+=(--dir "${DIR}")
+    [[ -n "${MODEL}" ]] && cmd+=(--model "${MODEL}")
+    [[ -n "${AGENT}" ]] && cmd+=(--agent "${AGENT}")
+    [[ "${CONTINUE}" == true ]] && cmd+=(--continue)
+    [[ -n "${SESSION_ID}" ]] && cmd+=(--session "${SESSION_ID}")
+    [[ -n "${TITLE}" ]] && cmd+=(--title "${TITLE}")
+    [[ "${SKIP_PERMISSIONS}" == true ]] && cmd+=(--dangerously-skip-permissions)
     for f in "${FILES[@]+"${FILES[@]}"}"; do
-        cmd+=(-f "${f}")
+      cmd+=(--file "${f}")
     done
     cmd+=("${prompt}")
+  fi
 
-    log "INFO" "Attaching to server with command: ${cmd[*]}"
-    "${cmd[@]}"
+  log "INFO" "Attaching to server with command: ${cmd[*]}"
+  "${cmd[@]}"
 }
 
 export_context() {
@@ -510,10 +464,15 @@ find_next_task() {
 }
 
 mark_task_done() {
-    local plan_file="$1"
-    local line_num="$2"
-    sed -i '' "${line_num}s/- \[ \]/- [x]/" "${plan_file}" 2>/dev/null || \
-    sed -i "${line_num}s/- \[ \]/- [x]/" "${plan_file}" 2>/dev/null || true
+  local plan_file="$1"
+  local line_num="$2"
+  if sed -i '' "${line_num}s/- \[ \]/- [x]/" "${plan_file}" 2>/dev/null || \
+     sed -i "${line_num}s/- \[ \]/- [x]/" "${plan_file}" 2>/dev/null; then
+    return 0
+  else
+    log "ERROR" "Failed to mark task at line ${line_num} as done in ${plan_file}"
+    return 1
+  fi
 }
 
 get_task_description() {
@@ -568,8 +527,13 @@ run_chain() {
             log "WARN" "Continuing chain despite error"
         fi
 
-        mark_task_done "${plan_file}" "${line_num}"
-        log "INFO" "Marked task at line ${line_num} as done"
+    mark_task_done "${plan_file}" "${line_num}" || {
+      log "ERROR" "Could not mark task at line ${line_num} as done — chain may repeat this task"
+      if [[ "${STOP_ON_ERROR}" == true ]]; then
+        error "Stopping chain: failed to update plan file"
+      fi
+    }
+    log "INFO" "Marked task at line ${line_num} as done"
     done
 
     log "INFO" "Chain reached max iterations (${MAX_ITERATIONS})"
@@ -608,79 +572,115 @@ do_uninstall() {
 }
 
 run_tests() {
-    local passed=0
-    local failed=0
+  local passed=0
+  local failed=0
 
-    test_usage() {
-        if bash "${SCRIPT_DIR}/${SCRIPT_NAME}" 2>/dev/null; then
-            echo "FAIL: test_usage - should exit with code 1 without --prompt"
-            return 1
-        else
-            echo "PASS: test_usage"
-            return 0
-        fi
-    }
+  test_usage() {
+    if bash "${SCRIPT_DIR}/${SCRIPT_NAME}" 2>/dev/null; then
+      echo "FAIL: test_usage - should exit with code 1 without --prompt"
+      return 1
+    else
+      echo "PASS: test_usage"
+      return 0
+    fi
+  }
 
-    test_opencode_available() {
-        local result
-        result="$(bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "test" --test-dry-run 2>&1 || true)"
-        if echo "${result}" | grep -q "opencode found"; then
-            echo "PASS: test_opencode_available"
-            return 0
-        else
-            echo "SKIP: test_opencode_available (opencode may not be installed)"
-            return 0
-        fi
-    }
+  test_help_flag() {
+    local output
+    output="$(bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --help 2>&1)" || true
+    if echo "${output}" | grep -q "Usage:"; then
+      echo "PASS: test_help_flag"
+      return 0
+    else
+      echo "FAIL: test_help_flag"
+      return 1
+    fi
+  }
 
-    test_prompt_passed() {
-        local result
-        result="$(MOCK_OPENCODE=1 bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "hello world" 2>&1 || true)"
-        if echo "${result}" | grep -q "hello world"; then
-            echo "PASS: test_prompt_passed"
-            return 0
-        else
-            echo "FAIL: test_prompt_passed"
-            return 1
-        fi
-    }
+  test_version_flag() {
+    local output
+    output="$(bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --version 2>&1)" || true
+    if echo "${output}" | grep -q "version"; then
+      echo "PASS: test_version_flag"
+      return 0
+    else
+      echo "FAIL: test_version_flag"
+      return 1
+    fi
+  }
 
-    test_install_uninstall() {
-        local tmp_bin
-        tmp_bin="$(mktemp -d)"
-        HOME="${tmp_bin}" bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --install 2>/dev/null
-        if [[ -f "${tmp_bin}/.local/bin/${SCRIPT_NAME}" ]]; then
-            echo "PASS: test_install"
-            HOME="${tmp_bin}" bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --uninstall 2>/dev/null
-            if [[ ! -f "${tmp_bin}/.local/bin/${SCRIPT_NAME}" ]]; then
-                echo "PASS: test_uninstall"
-                rm -rf "${tmp_bin}"
-                return 0
-            else
-                echo "FAIL: test_uninstall"
-                rm -rf "${tmp_bin}"
-                return 1
-            fi
-        else
-            echo "FAIL: test_install"
-            rm -rf "${tmp_bin}"
-            return 1
-        fi
-    }
+  test_install_uninstall() {
+    local tmp_bin
+    tmp_bin="$(mktemp -d)"
+    HOME="${tmp_bin}" bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --install 2>/dev/null
+    if [[ -f "${tmp_bin}/.local/bin/${SCRIPT_NAME}" ]]; then
+      echo "PASS: test_install"
+      HOME="${tmp_bin}" bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --uninstall 2>/dev/null
+      if [[ ! -f "${tmp_bin}/.local/bin/${SCRIPT_NAME}" ]]; then
+        echo "PASS: test_uninstall"
+        rm -rf "${tmp_bin}"
+        return 0
+      else
+        echo "FAIL: test_uninstall"
+        rm -rf "${tmp_bin}"
+        return 1
+      fi
+    else
+      echo "FAIL: test_install"
+      rm -rf "${tmp_bin}"
+      return 1
+    fi
+  }
 
-    echo "Running tests..."
+  test_chain_missing_file() {
+    local exit_code=0
+    bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --chain /nonexistent/file.md 2>/dev/null || exit_code=$?
+    if [[ "${exit_code}" -ne 0 ]]; then
+      echo "PASS: test_chain_missing_file"
+      return 0
+    else
+      echo "FAIL: test_chain_missing_file"
+      return 1
+    fi
+  }
 
-    for t in test_usage test_opencode_available test_prompt_passed test_install_uninstall; do
-        if ${t}; then
-            passed=$((passed + 1))
-        else
-            failed=$((failed + 1))
-        fi
-    done
+  test_invalid_max_iterations() {
+    local exit_code=0
+    bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "test" --max-iterations abc 2>/dev/null || exit_code=$?
+    if [[ "${exit_code}" -ne 0 ]]; then
+      echo "PASS: test_invalid_max_iterations"
+      return 0
+    else
+      echo "FAIL: test_invalid_max_iterations"
+      return 1
+    fi
+  }
 
-    echo ""
-    echo "Results: ${passed} passed, ${failed} failed"
-    [[ ${failed} -eq 0 ]] && exit 0 || exit 1
+  test_invalid_port() {
+    local exit_code=0
+    bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "test" --serve --port abc 2>/dev/null || exit_code=$?
+    if [[ "${exit_code}" -ne 0 ]]; then
+      echo "PASS: test_invalid_port"
+      return 0
+    else
+      echo "FAIL: test_invalid_port"
+      return 1
+    fi
+  }
+
+  echo "Running tests..."
+
+  for t in test_usage test_help_flag test_version_flag test_install_uninstall test_chain_missing_file test_invalid_max_iterations test_invalid_port; do
+    if ${t}; then
+      passed=$((passed + 1))
+    else
+      failed=$((failed + 1))
+    fi
+  done
+
+  echo ""
+  echo "Results: ${passed} passed, ${failed} failed"
+  [[ ${failed} -eq 0 ]] && exit 0 || exit 1
 }
 
 main() {

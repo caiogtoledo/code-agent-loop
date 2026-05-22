@@ -60,11 +60,11 @@ bash code-agent-loop.sh -p "Continue..." \
 - `--state-dir PATH` – Directory for persistent state (default: `.opencode/loop-state/`).
 
 ## Server Mode
-Run the script as a background server and attach other sessions to it:
+Start `opencode serve` in background and attach run sessions to it:
 ```bash
 bash code-agent-loop.sh --serve --port 8080
 ```
-Use `--port` to specify a custom port (default: random).
+Use `--port` to specify a custom port (default: 4096).
 
 ## Development & Testing
 ```bash

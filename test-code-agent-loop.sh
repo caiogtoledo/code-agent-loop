@@ -118,10 +118,31 @@ test_chain_plan_missing() {
 }
 
 test_file_flag_missing() {
-    echo "Test: -f with missing file causes error"
-    local exit_code=0
-    bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "test" -f /nonexistent/file.txt 2>/dev/null || exit_code=$?
-    assert_exit_code 1 "${exit_code}" "missing -f file returns exit 1"
+  echo "Test: -f with missing file causes error"
+  local exit_code=0
+  bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "test" -f /nonexistent/file.txt 2>/dev/null || exit_code=$?
+  assert_exit_code 1 "${exit_code}" "missing -f file returns exit 1"
+}
+
+test_max_iterations_validation() {
+  echo "Test: --max-iterations with non-numeric value causes error"
+  local exit_code=0
+  bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "test" --max-iterations abc 2>/dev/null || exit_code=$?
+  assert_exit_code 1 "${exit_code}" "non-numeric max-iterations returns exit 1"
+}
+
+test_port_validation() {
+  echo "Test: --port with non-numeric value causes error"
+  local exit_code=0
+  bash "${SCRIPT_DIR}/${SCRIPT_NAME}" -p "test" --serve --port abc 2>/dev/null || exit_code=$?
+  assert_exit_code 1 "${exit_code}" "non-numeric port returns exit 1"
+}
+
+test_serve_default_port() {
+  echo "Test: --serve help text mentions port 4096"
+  local output
+  output="$(bash "${SCRIPT_DIR}/${SCRIPT_NAME}" --help 2>&1)" || true
+  assert_output_contains "4096" "${output}" "help shows default port 4096"
 }
 
 echo "=========================================="
@@ -138,6 +159,9 @@ test_install
 test_install_uninstall_cycle
 test_chain_plan_missing
 test_file_flag_missing
+test_max_iterations_validation
+test_port_validation
+test_serve_default_port
 
 echo ""
 echo "=========================================="
