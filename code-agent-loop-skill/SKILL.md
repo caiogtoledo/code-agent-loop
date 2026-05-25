@@ -18,6 +18,10 @@ The script lives at the project root. Find it by checking for `code-agent-loop.s
 
 ## Core Workflow
 
+> **Note:** The script defaults to the `nvidia/z-ai/glm-5.1` model (see `-m/--model` flag). If you need a different model, specify it explicitly with `-m <model>`.
+
+## Core Workflow
+
 ### 1. Basic Session Restart
 
 Close the current session and start a new one with a descriptive prompt:
@@ -87,6 +91,10 @@ Good: `"Continue implementing user registration. Completed: models/User.ts, rout
 - Use `--stop-on-error` for critical tasks where failures should halt the chain
 - Each chain iteration automatically marks tasks done in the plan file
 - The plan file must use `- [ ]` for pending and `- [x]` for completed tasks
+
+### Automatic Re‑spawn After Each Task
+
+When running in chain mode, the script finishes the current task, updates the plan, and then automatically starts a new opencode session for the next pending task. This self‑restart ensures a clean context for each step without manual intervention. No extra flags are required; just ensure `--max-iterations` is high enough to cover all tasks.
 
 ### Before Calling the Script
 
