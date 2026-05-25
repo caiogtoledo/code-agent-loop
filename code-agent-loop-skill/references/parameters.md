@@ -42,8 +42,8 @@ Complete reference for all `code-agent-loop.sh` flags with defaults, types, and 
 
 | Flag | Default | Type | Description |
 |------|---------|------|-------------|
-| `--serve` | false | flag | Start `opencode serve` in background and attach sessions to it. Avoids MCP cold boot on each iteration. |
-| `--port PORT` | random | int | Port for server mode. Use `0` or omit for random port. |
+| `--serve` | false | flag | Start `opencode serve` in background, attach run sessions to it. Avoids MCP cold boot on each iteration. |
+| `--port PORT` | 4096 | int | Port for server mode. Defaults to 4096. |
 
 ## Utilities
 
